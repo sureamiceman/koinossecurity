@@ -4,7 +4,7 @@
 //
 // VERSION must change with every release (keep it equal to appVersion in
 // config.js): a changed file is how phones notice there's a new version.
-const VERSION = '2.3.2';
+const VERSION = '2.4.0';
 const CACHE = 'koinos-shell-' + VERSION;
 const SHELL = [
   '/', '/index.html', '/styles.css', '/app.js', '/config.js',
@@ -75,11 +75,30 @@ self.addEventListener('fetch', (event) => {
   })());
 });
 
+// App icon badge (the red number on the Home Screen icon; iPhone 16.4+ from
+// the Home Screen, Chrome/Edge on computers; Android Chrome shows a dot from
+// the notification instead). The open app works out the real count (same as
+// the tab bar) and saves it here; while the app is closed, each notification
+// adds one.
+const BADGE_CACHE = 'koinos-badge';
+async function readBadge() {
+  try { const r = await (await caches.open(BADGE_CACHE)).match('/badge-count'); return r ? Number(await r.text()) || 0 : 0; } catch { return 0; }
+}
+async function bumpBadge(delta) {
+  try {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (wins.some((w) => w.visibilityState === 'visible')) return;   // the open app keeps the count itself
+    const n = Math.max(0, (await readBadge()) + delta);
+    await (await caches.open(BADGE_CACHE)).put('/badge-count', new Response(String(n)));
+    if (self.navigator.setAppBadge) await (n > 0 ? self.navigator.setAppBadge(n) : self.navigator.clearAppBadge());
+  } catch { /* badges not supported here */ }
+}
+
 // Push notifications (sent by netlify/functions/push.mjs).
 self.addEventListener('push', (event) => {
   let d = {};
   try { d = event.data ? event.data.json() : {}; } catch { d = { body: event.data && event.data.text() }; }
-  event.waitUntil(self.registration.showNotification(d.title || 'Koinos Security', {
+  event.waitUntil(Promise.all([bumpBadge(1), self.registration.showNotification(d.title || 'Koinos Security', {
     body: d.body || '',
     tag: d.tag || undefined,
     renotify: !!d.tag,
@@ -91,7 +110,7 @@ self.addEventListener('push', (event) => {
     requireInteraction: !!d.requireInteraction,
     vibrate: d.urgent ? [400, 150, 400, 150, 400] : undefined,
     data: { url: d.url || '#/alerts', kind: d.kind || '', token: d.token || '', shift: d.shift || '' }
-  }));
+  })]));
 });
 
 async function openApp(hash) {
@@ -113,6 +132,7 @@ async function confirmFromNotification(data) {
     const res = await fetch('/api/shift-reply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: data.token }) });
     const j = await res.json().catch(() => ({}));
     if (res.ok && j.state === 'confirmed') {
+      await bumpBadge(-1);   // answered: one less waiting
       await self.registration.showNotification('Thanks, you\'re confirmed', {
         body: 'It shows as Confirmed on the schedule.', tag: 'confirm-' + data.shift, icon: '/icons/icon-192.png', badge: '/icons/favicon-32.png', data: { url: '#/schedule' }
       });

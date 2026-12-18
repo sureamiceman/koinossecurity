@@ -1350,6 +1350,7 @@
 
   async function signOut() {
     unsubscribe();
+    setIconBadge(0);
     try { await sb.auth.signOut(); } catch { /* offline — local session is still cleared below */ }
     cacheClear();
     state.session = null;
@@ -1390,6 +1391,19 @@
   const unseenAlerts = () => state.data.bulletins.filter((b) => isLive(b) && new Date(b.created_at).getTime() > state.lastSeenAlerts).length;
   const pendingCount = () => state.data.profiles.filter((p) => p.role === 'pending').length;
 
+  // App icon badge: the number on the Home Screen icon (iPhone 16.4+ from the
+  // Home Screen with notifications allowed; Chrome/Edge on computers; Android
+  // shows a dot from the notification instead). It counts what's new: unseen
+  // alerts, unseen board posts and replies, and "are you still on?" checks to
+  // answer. The count is also saved for the offline helper (sw.js), which adds
+  // one for each notification that arrives while the app is closed.
+  function setIconBadge(n) {
+    if (state.iconBadge === n) return;
+    state.iconBadge = n;
+    try { if ('setAppBadge' in navigator) (n > 0 ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {}); } catch { /* not supported */ }
+    try { if (window.caches) caches.open('koinos-badge').then((c) => c.put('/badge-count', new Response(String(n)))).catch(() => {}); } catch { /* not supported */ }
+  }
+
   // Swipe on the bottom bar to move one tab in the direction of the swipe.
   function swipeTabs(nav, activeTab) {
     let x0 = null, y0 = 0, swiped = false;
@@ -1414,6 +1428,7 @@
   function mainView() {
     let [tab, id, sub] = route();
     if ((tab === 'users' || tab === 'assignments') && !isAdmin()) tab = 'more';
+    if (tab !== 'users') state.pushDevicesAsked = false;   // reload who has notifications next time Manage users opens
     if (tab === 'attendance-setup' && !isAdmin()) tab = 'attendance';
     if (tab === 'background' && !(isAdmin() || isOfficeAdmin())) tab = 'more';
     if (tab !== 'contacts' && tab !== 'map' && state.returnTo && !(tab === 'sops' && '#/sops/' + id === state.returnTo.hash)) state.returnTo = null;
@@ -1432,6 +1447,7 @@
     }
     const alertCount = activeTab === 'alerts' ? 0 : unseenAlerts();
     const moreCount = isAdmin() ? pendingCount() : 0;
+    setIconBadge(unseenAlerts() + unseenBoard() + myAskedShifts().length);
 
     return h('div', { class: 'shell' },
       h('header', { class: 'topbar' },
@@ -1463,6 +1479,8 @@
         : (PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]) || (new Date(b.created_at) - new Date(a.created_at)));
 
     const content = [];
+    const nudge = pushNudge();
+    if (nudge) content.push(nudge);
     content.push(h('div', { class: 'chips' },
       h('button', { class: 'chip' + (state.showArchived ? '' : ' on'), onclick: () => { state.showArchived = false; render(); } }, `Current (${live.length})`),
       h('button', { class: 'chip' + (state.showArchived ? ' on' : ''), onclick: () => { state.showArchived = true; render(); } }, `Past (${archived.length})`)));
@@ -3644,13 +3662,18 @@
     return h('div', { class: 'card' }, parts);
   }
 
-  // Gentle prompt on the board until this device has notifications on.
+  // Prompt on the Alerts and Board tabs until this device has notifications
+  // on (shows again each time the app is opened, until they're on).
   function pushNudge() {
-    if (state.pushStatus !== 'off' && state.pushStatus !== 'needs-install') return null;
+    const st = state.pushStatus;
+    if (st !== 'off' && st !== 'needs-install' && st !== 'blocked') return null;
     if (state.pushNudgeHidden) return null;
+    const text = st === 'off' ? "Notifications are off on this device, so you'll miss alerts and cover requests."
+      : st === 'blocked' ? 'Notifications are blocked on this device, so you\'ll miss alerts and cover requests.'
+        : 'Add the app to your Home Screen to get notifications.';
     return h('div', { class: 'notice row' },
-      h('div', { class: 'grow' }, state.pushStatus === 'off' ? 'Get notified about new posts and cover requests.' : 'Add the app to your Home Screen to get notifications.'),
-      state.pushStatus === 'off' ? h('button', { class: 'btn small primary', onclick: enablePush }, 'Turn on') : h('a', { class: 'btn small', href: '#/more' }, 'How'),
+      h('div', { class: 'grow' }, text),
+      st === 'off' ? h('button', { class: 'btn small primary', onclick: enablePush }, 'Turn on') : h('a', { class: 'btn small', href: '#/more' }, 'How'),
       h('button', { class: 'icon-btn', 'aria-label': 'Dismiss', onclick: () => { state.pushNudgeHidden = true; render(); } }, icon('x')));
   }
 
@@ -5975,8 +5998,24 @@
       r ? h('span', { class: 'muted' }, ` (on roster: ${[r.ccw_qualified ? 'CCW' : null, r.is_medical ? 'Medical' : null].filter(Boolean).join(', ') || 'neither yet'})`) : h('span', { class: 'muted' }, ' (not on the roster yet)'));
   }
 
+  // Who has notifications on (admins; needs the 2.4.0 database update, and
+  // shows nothing until it's run). Loaded each time Manage users opens.
+  async function loadPushDevices() {
+    const { data, error } = await sb.rpc('push_devices_summary');
+    state.pushDevices = error ? null : new Map((data || []).map((r) => [r.profile_id, r]));
+    render();
+  }
+  function pushLine(p) {
+    if (!state.pushDevices || p.role === 'pending') return null;
+    const d = state.pushDevices.get(p.id);
+    return d
+      ? h('div', { class: 'muted small' }, `🔔 Notifications on (${d.kinds.join(', ')}${d.devices > d.kinds.length ? `, ${d.devices} devices` : ''})`)
+      : h('div', { class: 'small danger-text' }, '🔕 Notifications off: not getting alerts');
+  }
+
   function usersView() {
     const me = state.profile.id;
+    if (!state.pushDevicesAsked) { state.pushDevicesAsked = true; loadPushDevices(); }
     const groups = [
       ['pending', 'Waiting for approval'],
       ['member', 'Members'],
@@ -6020,6 +6059,7 @@
               p.is_office_admin ? h('span', { class: 'badge inline info-badge' }, 'Office Admin') : null),
             h('div', { class: 'muted small' }, p.email),
             h('div', { class: 'muted small' }, 'Joined ' + relTime(p.created_at)),
+            pushLine(p),
             declaredLine(p)),
           actions);
       })));
@@ -6180,7 +6220,8 @@
     setInterval(() => checkForUpdate({}), 30 * 60000);
     window.addEventListener('offline', render);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && isMember()) refreshAll();
+      if (document.visibilityState === 'visible') state.iconBadge = null;   // notifications may have changed it while away
+      if (document.visibilityState === 'visible' && isMember()) { refreshAll(); setIconBadge(unseenAlerts() + unseenBoard() + myAskedShifts().length); }
       if (document.visibilityState === 'visible') checkForUpdate({});
     });
 

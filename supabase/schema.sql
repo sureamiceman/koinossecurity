@@ -2924,3 +2924,23 @@ do $$ begin
      where name in ('Alpha','Bravo','Charlie','Delta');
   end if;
 end $$;
+
+-- 2.4.0: Manage users shows admins who has notifications turned on, and on
+-- which kinds of device (no addresses or keys, just a count and the kind).
+create or replace function public.push_devices_summary()
+returns table (profile_id uuid, devices int, kinds text[])
+language sql stable security definer set search_path = public as $$
+  select s.profile_id, count(*)::int,
+         array_agg(distinct case
+           when s.user_agent ~* 'iphone' then 'iPhone'
+           when s.user_agent ~* 'ipad' then 'iPad'
+           when s.user_agent ~* 'android' then 'Android'
+           when s.user_agent ~* 'macintosh' then 'Mac or iPad'
+           when s.user_agent ~* 'windows' then 'Windows'
+           else 'other' end)
+    from public.push_subscriptions s
+   where public.is_admin()
+   group by s.profile_id
+$$;
+revoke all on function public.push_devices_summary() from public, anon;
+grant execute on function public.push_devices_summary() to authenticated;
